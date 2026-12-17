@@ -193,6 +193,11 @@ handlers.rawafedReportSurvey=async req=>{
  const receipt=ref('rawafedReportReceipts',await hmac('report-attempt',aid));
  return db.runTransaction(async tx=>{const rs=await tx.get(receipt),r=rs.data();if(!r?.passed)throw new HttpsError('failed-precondition','المحاولة غير مسجلة.');if(r.surveyDone)return {recorded:true};const stat=ref('rawafedReportStats',r.quizId),s=(await tx.get(stat)).data();if(!s)throw new HttpsError('not-found','التقرير غير متاح.');const update={surveyCount:(s.surveyCount||0)+1};d.survey.forEach((v,i)=>update['agree'+i]=(s['agree'+i]||0)+Number(v===3));tx.set(stat,update,{merge:true});tx.set(receipt,{surveyDone:true},{merge:true});return {recorded:true}});
 };
+handlers.rawafedCertificatePrint=async req=>{
+ const aid=String(req.data.attemptId||'');if(!/^[a-f0-9-]{36}$/.test(aid))throw new HttpsError('invalid-argument','محاولة غير صالحة.');
+ const key=await hmac('report-attempt',aid),receipt=ref('rawafedReportReceipts',key),entry=ref('rawafedParticipants',key);
+ return db.runTransaction(async tx=>{const [rr,er]=await Promise.all([tx.get(receipt),tx.get(entry)]),r=rr.data(),e=er.data();if(!r?.passed||!r.surveyDone||!e?.completed||!e.passed||r.quizId!==e.quizId)throw new HttpsError('failed-precondition','المحاولة الرسمية غير مكتملة.');if(!e.printRequestedAt)tx.set(entry,{printRequestedAt:Date.now()},{merge:true});return {recorded:true};});
+};
 async function reportAccess(req){
  const u=req.auth;if(!u)throw new HttpsError('permission-denied','سجلي الدخول بحساب المعلمة.');
  const admin=u.uid===env.ADMIN_UID&&u.token.email_verified===true&&u.token.firebase?.sign_in_provider!=='custom';
@@ -204,7 +209,7 @@ handlers.rawafedParticipants=async req=>{
  const {u,admin}=await reportAccess(req),c=db.collection('rawafedParticipants');
  const snapshot=await (admin?c.limit(10001):c.where('ownerUid','==',u.uid).limit(10001)).get();
  if(snapshot.docs.length>10000)throw new HttpsError('resource-exhausted','عدد المشاركات تجاوز حد العرض؛ يلزم تقسيمها إلى فترات.');
- return {admin,items:snapshot.docs.map(x=>{const {name,className,teacher,subject,grade,chapter,startedAt,completed,completedAt,score,total,percent,passed}=x.data();return {name,className,teacher,subject,grade,chapter,startedAt,completed,completedAt,score,total,percent,passed}})};
+ return {admin,items:snapshot.docs.map(x=>{const {name,className,teacher,subject,grade,chapter,startedAt,completed,completedAt,score,total,percent,passed,ownerUid,printRequestedAt}=x.data();return {name,className,teacher,subject,grade,chapter,startedAt,completed,completedAt,score,total,percent,passed,ownerUid,printRequestedAt}})};
 };
 handlers.rawafedReports=async req=>{
  const {u,admin}=await reportAccess(req);
@@ -266,13 +271,13 @@ return handlers;
 export default {async fetch(request,env){
  const origin=request.headers.get('Origin');const headers={'Content-Type':'application/json','Cache-Control':'no-store','Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization','Vary':'Origin'};
  const respond=(body,status=200)=>new Response(JSON.stringify(body),{status,headers});
- if(request.method==='GET')return respond({service:'rawafed-login',version:'20261217-participants',reportsEnabled:env.ENABLE_REPORTS==='yes',configured:!!(env.ENABLE_PIN==='yes'&&env.FIREBASE_SERVICE_ACCOUNT&&env.PIN_PEPPER&&env.ADMIN_UID)});
+ if(request.method==='GET')return respond({service:'rawafed-login',version:'20261217-six-reports',reportsEnabled:env.ENABLE_REPORTS==='yes',configured:!!(env.ENABLE_PIN==='yes'&&env.FIREBASE_SERVICE_ACCOUNT&&env.PIN_PEPPER&&env.ADMIN_UID)});
  if(origin!==ORIGIN)return respond({error:{status:'PERMISSION_DENIED',message:'Origin not allowed'}},403);
  if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
  if(request.method!=='POST')return respond({},405);
  try{
   const route=new URL(request.url).pathname.slice(1);
-  const isReport=['rawafedReportAttempt','rawafedReportSurvey','rawafedReports','rawafedParticipantStart','rawafedParticipants'].includes(route);
+  const isReport=['rawafedReportAttempt','rawafedReportSurvey','rawafedReports','rawafedParticipantStart','rawafedParticipants','rawafedCertificatePrint'].includes(route);
   if(isReport?env.ENABLE_REPORTS!=='yes':env.ENABLE_PIN!=='yes')throw new HttpsError('failed-precondition',isReport?'خدمة التقارير لم تُفعّل بعد.':'خدمة الدخول لم تُفعّل بعد.');
   if(!isReport&&!['rawafedPinRegister','rawafedPinLogin','rawafedPinPending','rawafedPinApprove','rawafedPinReject','rawafedAdminDashboard','rawafedAdminSetActive','rawafedAdminResetPin'].includes(route))return respond({},404);
   const raw=await request.text();if(raw.length>4096)throw new HttpsError('invalid-argument','طلب غير صالح.');
