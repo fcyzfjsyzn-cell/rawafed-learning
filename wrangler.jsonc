@@ -1,3 +1,4 @@
+
 {
   "name": "rawafed-login",
   "main": "./rawafed-worker.mjs",
@@ -8,5 +9,12 @@
   "vars": {
     "ENABLE_PIN": "yes",
     "ENABLE_REPORTS": "yes"
-  }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rawafed-db",
+      "database_id": "0e669572-b1bc-4d63-b497-4e447ee0033c"
+    }
+  ]
 }
