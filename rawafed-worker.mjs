@@ -11,7 +11,7 @@ const randomBytes=n=>({toString:()=>Array.from(crypto.getRandomValues(new Uint8A
 class HttpsError extends Error{constructor(code,message){super(message);this.code=code}}
 const DELETE=Symbol('delete'),STAMP=Symbol('stamp');
 const FieldValue={delete:()=>DELETE,serverTimestamp:()=>STAMP};
-function val(x){if(x===null)return {nullValue:null};if(typeof x==='boolean')return {booleanValue:x};if(Number.isInteger(x))return {integerValue:String(x)};if(typeof x==='number')return {doubleValue:x};return {stringValue:String(x)}}
+function val(x){if(Array.isArray(x))return {arrayValue:{values:x.map(val)}};if(x===null)return {nullValue:null};if(typeof x==='boolean')return {booleanValue:x};if(Number.isInteger(x))return {integerValue:String(x)};if(typeof x==='number')return {doubleValue:x};return {stringValue:String(x)}}
 function decode(x){if('arrayValue'in x)return (x.arrayValue.values||[]).map(decode);if('mapValue'in x)return Object.fromEntries(Object.entries(x.mapValue.fields||{}).map(([k,v])=>[k,decode(v)]));if('integerValue'in x)return Number(x.integerValue);if('doubleValue'in x)return x.doubleValue;if('booleanValue'in x)return x.booleanValue;if('stringValue'in x)return x.stringValue;if('timestampValue'in x)return x.timestampValue;return null}
 function snap(d){const fields=d?.fields;return {exists:!!fields,data:()=>fields?Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,decode(v)])):undefined,id:d?.name?.split('/').pop()}}
 function write(path,fields,merge){const update={name:path,fields:{}},transforms=[],mask=[];for(const [key,v] of Object.entries(fields)){if(v===STAMP){transforms.push({fieldPath:key,setToServerValue:'REQUEST_TIME'});continue}mask.push(key);if(v!==DELETE)update.fields[key]=val(v)}return {update,...(merge?{updateMask:{fieldPaths:mask}}:{}),...(transforms.length?{updateTransforms:transforms}:{})}}
@@ -49,7 +49,7 @@ const {db,auth,hmac}=services;const handlers={};
 const clean=s=>String(s??'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
 const digits=s=>String(s??'').replace(/[٠-٩]/g,c=>String(c.charCodeAt(0)-1632)).replace(/[۰-۹]/g,c=>String(c.charCodeAt(0)-1776));
 const ref=(c,id)=>db.collection(c).doc(id);
-function fail(){throw new HttpsError('permission-denied','تعذر الدخول. تحققي من الاسم والرقم السري أو انتظري اعتماد التسجيل.');}
+function fail(){throw new HttpsError('permission-denied','تعذر الدخول. تحققي من الاسم والرقم السري أو استخدمي طريقة الدخول السابقة.');}
 function requireAdmin(req){if(req.auth?.uid!==env.ADMIN_UID||req.auth?.token.email_verified!==true||req.auth?.token.firebase?.sign_in_provider==='custom')throw new HttpsError('permission-denied','هذه العملية للمشرفة العامة فقط.');}
 function validateCode(req){if(digits(req.data?.code).trim()!=='2027')throw new HttpsError('permission-denied','الكود الموحد غير صحيح.');}
 function timeState(snap,now,ms){const d=snap.data()||{};return now-(d.start||0)<ms?{start:d.start,count:d.count||0}:{start:now,count:0}}
@@ -62,18 +62,30 @@ handlers.rawafedPinRegister=async req=>{
  const name=String(req.data?.name??'').trim().replace(/\s+/g,' '),key=clean(name),pin=digits(req.data?.pin).trim(),confirm=digits(req.data?.confirm).trim();
  if(key.length<3||key.length>120)throw new HttpsError('invalid-argument','اكتبي اسمك الكامل.');
  if(pin!==confirm||!acceptablePin(pin))throw new HttpsError('invalid-argument','اختاري ستة أرقام غير متكررة أو متسلسلة، وأعيدي كتابتها.');
- const email=String(req.data?.email??'').trim().toLowerCase();
- if(email.length>254||(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))throw new HttpsError('invalid-argument','اكتبي بريد حسابك السابق الصحيح أو اتركي الخانة فارغة.');
- const alias=await hmac('alias',key),id=randomUUID(),receipt=randomBytes(4).toString('hex').toUpperCase(),now=Date.now(),hour=60*60*1000;
- const pending=ref('rawafedPinRequests',id),a=await rateRef(req,'register-alias',alias),n=await rateRef(req,'register-ip',ip(req)),g=ref('rawafedPinRateLimits','register-global');
- await db.runTransaction(async tx=>{
-  const [as,ns,gs]=await Promise.all([tx.get(a),tx.get(n),tx.get(g)]);
+ // No unauthenticated linking or resetting of an existing account.
+ if(String(req.data?.email??'').trim())throw new HttpsError('failed-precondition','للحفاظ على أعمالكِ، ادخلي بحساب البريد السابق. لا يمكن ربطه تلقائياً.');
+ const alias=await hmac('alias',key),now=Date.now(),hour=3600000;
+ const credential=ref('rawafedPinCredentials',alias),a=await rateRef(req,'register-alias',alias),n=await rateRef(req,'register-ip',ip(req)),g=ref('rawafedPinRateLimits','register-global');
+ const exists=await db.runTransaction(async tx=>{
+  const [as,ns,gs,old]=await Promise.all([tx.get(a),tx.get(n),tx.get(g),tx.get(credential)]);
   const ar=timeState(as,now,hour),nr=timeState(ns,now,hour),gr=timeState(gs,now,hour);
   if(ar.count>=3||nr.count>=20||gr.count>=100)throw new HttpsError('resource-exhausted','تكررت طلبات التسجيل؛ حاولي لاحقًا.');
   tx.set(a,{start:ar.start,count:ar.count+1});tx.set(n,{start:nr.start,count:nr.count+1});tx.set(g,{start:gr.start,count:gr.count+1});
-  tx.set(pending,{name,alias,hash:await pinHash(key,pin),email,receipt,status:'pending',createdAt:FieldValue.serverTimestamp(),expiresAtMs:now+7*86400000});
+  return old.exists;
  });
- return {receipt};
+ if(exists)throw new HttpsError('already-exists','يوجد حساب بهذا الاسم. اختاري لدي حساب، أو استخدمي اسمًا مميزًا إذا تشابهت الأسماء.');
+ const uid='rw_pin_'+randomUUID().replace(/-/g,''),version=randomUUID(),hash=await pinHash(key,pin);
+ await auth.createUser({uid,displayName:name});
+ if(uid===env.ADMIN_UID)throw new HttpsError('failed-precondition','حساب المشرفة يبقى بالبريد.');
+ const owner=ref('rawafedPinAccess',uid),workspace=ref('teacherWorkspaces',uid);
+ await db.runTransaction(async tx=>{
+  const [old,access,ws]=await Promise.all([tx.get(credential),tx.get(owner),tx.get(workspace)]);
+  if(old.exists||access.exists||ws.exists)throw new HttpsError('already-exists','هذا الحساب موجود؛ اختاري لدي حساب.');
+  tx.set(credential,{uid,hash,version,active:true,updatedAt:FieldValue.serverTimestamp()});
+  tx.set(owner,{version,active:true,alias,updatedAt:FieldValue.serverTimestamp()});
+  tx.set(workspace,{name,subject:'',subjects:[],banks:[],revision:1,updatedAt:FieldValue.serverTimestamp()});
+ });
+ return {token:await auth.createCustomToken(uid,{rawafed_pin:true,rawafed_pin_version:version})};
 };
 handlers.rawafedPinPending=async req=>{
  requireAdmin(req);
