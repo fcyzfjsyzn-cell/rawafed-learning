@@ -12,7 +12,7 @@ class HttpsError extends Error{constructor(code,message){super(message);this.cod
 const DELETE=Symbol('delete'),STAMP=Symbol('stamp');
 const FieldValue={delete:()=>DELETE,serverTimestamp:()=>STAMP};
 function val(x){if(x===null)return {nullValue:null};if(typeof x==='boolean')return {booleanValue:x};if(Number.isInteger(x))return {integerValue:String(x)};if(typeof x==='number')return {doubleValue:x};return {stringValue:String(x)}}
-function decode(x){if('integerValue'in x)return Number(x.integerValue);if('doubleValue'in x)return x.doubleValue;if('booleanValue'in x)return x.booleanValue;if('stringValue'in x)return x.stringValue;if('timestampValue'in x)return x.timestampValue;return null}
+function decode(x){if('arrayValue'in x)return (x.arrayValue.values||[]).map(decode);if('mapValue'in x)return Object.fromEntries(Object.entries(x.mapValue.fields||{}).map(([k,v])=>[k,decode(v)]));if('integerValue'in x)return Number(x.integerValue);if('doubleValue'in x)return x.doubleValue;if('booleanValue'in x)return x.booleanValue;if('stringValue'in x)return x.stringValue;if('timestampValue'in x)return x.timestampValue;return null}
 function snap(d){const fields=d?.fields;return {exists:!!fields,data:()=>fields?Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,decode(v)])):undefined,id:d?.name?.split('/').pop()}}
 function write(path,fields,merge){const update={name:path,fields:{}},transforms=[],mask=[];for(const [key,v] of Object.entries(fields)){if(v===STAMP){transforms.push({fieldPath:key,setToServerValue:'REQUEST_TIME'});continue}mask.push(key);if(v!==DELETE)update.fields[key]=val(v)}return {update,...(merge?{updateMask:{fieldPaths:mask}}:{}),...(transforms.length?{updateTransforms:transforms}:{})}}
 async function fetchJson(url,options){const r=await fetch(url,options);const body=await r.json().catch(()=>({}));if(!r.ok){const e=new Error('upstream error');e.status=r.status;e.detail=body.error?.status||body.error?.message||'';throw e}return body}
@@ -30,17 +30,17 @@ async function createServices(env){
  const dbname='projects/'+PROJECT+'/databases/(default)',base='https://firestore.googleapis.com/v1/'+dbname+'/documents';
  const post=(url,body)=>fetchJson(url,{method:'POST',headers,body:JSON.stringify(body)});
  const fsread=async(path,tx)=>{try{return snap(await fetchJson('https://firestore.googleapis.com/v1/'+path+(tx?'?transaction='+encodeURIComponent(tx):''),{headers}))}catch(e){if(e.status===404)return snap(null);throw e}};
- const db={collection:c=>({doc:id=>({path:dbname+'/documents/'+c+'/'+id,get(){return fsread(this.path)}}),where:(field,op,value)=>({limit:n=>({get:async()=>({docs:(await post(base+':runQuery',{structuredQuery:{from:[{collectionId:c}],where:{fieldFilter:{field:{fieldPath:field},op:'EQUAL',value:val(value)}},limit:n}})).filter(x=>x.document).map(x=>snap(x.document))})})})}),runTransaction:async fn=>{
+ const db={collection:c=>({limit:n=>({get:async()=>({docs:(await post(base+':runQuery',{structuredQuery:{from:[{collectionId:c}],limit:n}})).filter(x=>x.document).map(x=>snap(x.document))})}),doc:id=>({path:dbname+'/documents/'+c+'/'+id,get(){return fsread(this.path)}}),where:(field,op,value)=>({limit:n=>({get:async()=>({docs:(await post(base+':runQuery',{structuredQuery:{from:[{collectionId:c}],where:{fieldFilter:{field:{fieldPath:field},op:'EQUAL',value:val(value)}},limit:n}})).filter(x=>x.document).map(x=>snap(x.document))})})})}),runTransaction:async fn=>{
  for(let i=0;i<3;i++){let tx;try{tx=(await post(base+':beginTransaction',{options:{readWrite:{}}})).transaction;const writes=[];const result=await fn({get:r=>fsread(r.path,tx),set:(r,d,o)=>writes.push(write(r.path,d,o?.merge))});await post(base+':commit',{transaction:tx,writes});return result}catch(e){if(tx)await post(base+':rollback',{transaction:tx}).catch(()=>{});if(e.status!==409||i===2)throw e}}}};
  const authBase='https://identitytoolkit.googleapis.com/v1/projects/'+PROJECT+'/accounts';
  async function lookup(body){const r=await post(authBase+':lookup',body);const u=r.users?.[0];if(!u){const e=new Error('no user');e.code='auth/user-not-found';throw e}return {uid:u.localId,disabled:u.disabled===true}}
  const auth={getUserByEmail:email=>lookup({email:[email]}),getUser:uid=>lookup({localId:[uid]}),createUser:async({uid,displayName})=>{try{return await post(authBase,{localId:uid,displayName})}catch(e){if(e.detail.includes('DUPLICATE_LOCAL_ID')||e.detail.includes('LOCAL_ID_EXISTS'))e.code='auth/uid-already-exists';throw e}},createCustomToken:async(uid,claims)=>{const t=nowSec();return jwt({iss:account.client_email,sub:account.client_email,aud:'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',iat:t,exp:t+900,uid,claims})}};
  return {db,auth,hmac};
 }
-async function verifyAdminRequest(request,env){
+async function verifyAdminRequest(request,env,report=false){
  const token=request.headers.get('Authorization')?.replace(/^Bearer /,'');
  if(!token)return null;
- try{const r=await fetchJson('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key='+API_KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idToken:token})});const u=r.users?.[0],claims=JSON.parse(new TextDecoder().decode(unbase64(token.split('.')[1])));if(!u||u.localId!==env.ADMIN_UID||u.disabled||!u.emailVerified||claims.sub!==u.localId||claims.aud!==PROJECT||claims.iss!=='https://securetoken.google.com/'+PROJECT||claims.email_verified!==true||claims.firebase?.sign_in_provider!=='password'&&claims.firebase?.sign_in_provider!=='google.com')return null;return {uid:u.localId,token:claims}}catch{return null}
+ try{const r=await fetchJson('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key='+API_KEY,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idToken:token})});const u=r.users?.[0],claims=JSON.parse(new TextDecoder().decode(unbase64(token.split('.')[1])));if(!u||(!report&&u.localId!==env.ADMIN_UID)||u.disabled||claims.sub!==u.localId||claims.aud!==PROJECT||claims.iss!=='https://securetoken.google.com/'+PROJECT||(!report&&(!u.emailVerified||claims.email_verified!==true||!['password','google.com'].includes(claims.firebase?.sign_in_provider)))||(report&&!(claims.firebase?.sign_in_provider==='custom'?claims.rawafed_pin===true:u.emailVerified&&claims.email_verified===true&&['password','google.com'].includes(claims.firebase?.sign_in_provider))))return null;return {uid:u.localId,token:claims}}catch{return null}
 }
 function equal(a,b){if(typeof a!=='string'||typeof b!=='string'||a.length!==64||b.length!==64)return false;let d=0;for(let i=0;i<64;i++)d|=a.charCodeAt(i)^b.charCodeAt(i);return d===0}
 
@@ -141,6 +141,38 @@ handlers.rawafedPinLogin=async req=>{
  return {token:await auth.createCustomToken(result.uid,{rawafed_pin:true,rawafed_pin_version:result.version})};
 };
 
+handlers.rawafedReportAttempt=async req=>{
+ const d=req.data, qid=String(d.quizId||''), aid=String(d.attemptId||'');
+ if(!/^[a-f0-9]{64}$/.test(qid)||!/^[a-f0-9-]{36}$/.test(aid)||!Array.isArray(d.answers)||d.answers.length>500)throw new HttpsError('invalid-argument','بيانات المحاولة غير صالحة.');
+ const quiz=ref('publishedQuizzes',qid),stat=ref('rawafedReportStats',qid),receipt=ref('rawafedReportReceipts',await hmac('report-attempt',aid)),rate=await rateRef(req,'report-ip',ip(req));
+ return db.runTransaction(async tx=>{
+ const [qr,sr,rr,lr]=await Promise.all([tx.get(quiz),tx.get(stat),tx.get(receipt),tx.get(rate)]);
+ if(rr.exists){if(rr.data().quizId!==qid)throw new HttpsError('invalid-argument','محاولة غير صالحة.');return {recorded:true}}
+ const q=qr.data();if(!q||!Array.isArray(q.qs)||q.qs.length!==d.answers.length||!q.qs.length||!q.ownerUid||Date.parse(q.updatedAt)!==d.version||d.answers.some((a,i)=>!Number.isInteger(a)||a< -1||a>=q.qs[i].options.length))throw new HttpsError('failed-precondition','تغيرت المسابقة أو لم تعد متاحة.');
+ const now=Date.now(),lim=timeState(lr,now,3600000);if(lim.count>=180)throw new HttpsError('resource-exhausted','حاولي المزامنة لاحقًا.');
+ const score=q.qs.filter((x,i)=>x.answer===d.answers[i]).length,percent=Math.round(score*100/q.qs.length),passed=score*100>=q.pass*q.qs.length;
+ const old=sr.data()||{};if(old.ownerUid&&old.ownerUid!==q.ownerUid)throw new HttpsError('failed-precondition','تغير مالك المسابقة.');
+ tx.set(rate,{start:lim.start,count:lim.count+1});
+ tx.set(stat,{ownerUid:q.ownerUid,teacher:q.teacher,subject:q.subject,grade:q.grade,chapter:q.chapter,attempts:(old.attempts||0)+1,passed:(old.passed||0)+Number(passed),totalPercent:(old.totalPercent||0)+percent,perfect:(old.perfect||0)+Number(score===q.qs.length),firstAt:old.firstAt||now,lastAt:now},{merge:true});
+ tx.set(receipt,{quizId:qid,passed,surveyDone:false,createdAt:now});
+ return {recorded:true};
+ });
+};
+handlers.rawafedReportSurvey=async req=>{
+ const d=req.data,aid=String(d.attemptId||'');if(!/^[a-f0-9-]{36}$/.test(aid)||!Array.isArray(d.survey)||d.survey.length!==4||d.survey.some(v=>![1,2,3].includes(v)))throw new HttpsError('invalid-argument','استبيان غير صالح.');
+ const receipt=ref('rawafedReportReceipts',await hmac('report-attempt',aid));
+ return db.runTransaction(async tx=>{const rs=await tx.get(receipt),r=rs.data();if(!r?.passed)throw new HttpsError('failed-precondition','المحاولة غير مسجلة.');if(r.surveyDone)return {recorded:true};const stat=ref('rawafedReportStats',r.quizId),s=(await tx.get(stat)).data();if(!s)throw new HttpsError('not-found','التقرير غير متاح.');const update={surveyCount:(s.surveyCount||0)+1};d.survey.forEach((v,i)=>update['agree'+i]=(s['agree'+i]||0)+Number(v===3));tx.set(stat,update,{merge:true});tx.set(receipt,{surveyDone:true},{merge:true});return {recorded:true}});
+};
+handlers.rawafedReports=async req=>{
+ const u=req.auth;if(!u)throw new HttpsError('permission-denied','سجلي الدخول بحساب المعلمة.');
+ const admin=u.uid===env.ADMIN_UID&&u.token.email_verified===true&&u.token.firebase?.sign_in_provider!=='custom';
+ if(u.token.firebase?.sign_in_provider==='custom'){const a=(await ref('rawafedPinAccess',u.uid).get()).data();if(!a?.active||a.version!==u.token.rawafed_pin_version||u.token.rawafed_pin!==true)throw new HttpsError('permission-denied','الحساب غير مفعل.');}
+ else if(u.token.email_verified!==true)throw new HttpsError('permission-denied','أكدي البريد أولًا.');
+ const c=db.collection('rawafedReportStats'),snapshot=await (admin?c.limit(501):c.where('ownerUid','==',u.uid).limit(501)).get();
+ if(snapshot.docs.length>500)throw new HttpsError('resource-exhausted','يتطلب هذا العدد تقسيم التقارير إلى فترات.');
+ return {admin,items:snapshot.docs.map(x=>x.data())};
+};
+
 return handlers;
 }
 export default {async fetch(request,env){
@@ -151,14 +183,15 @@ export default {async fetch(request,env){
  if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
  if(request.method!=='POST')return respond({},405);
  try{
-  if(env.ENABLE_PIN!=='yes')throw new HttpsError('failed-precondition','خدمة الدخول لم تُفعّل بعد.');
   const route=new URL(request.url).pathname.slice(1);
-  if(!['rawafedPinRegister','rawafedPinLogin','rawafedPinPending','rawafedPinApprove','rawafedPinReject'].includes(route))return respond({},404);
+  const isReport=['rawafedReportAttempt','rawafedReportSurvey','rawafedReports'].includes(route);
+  if(isReport?env.ENABLE_REPORTS!=='yes':env.ENABLE_PIN!=='yes')throw new HttpsError('failed-precondition',isReport?'خدمة التقارير لم تُفعّل بعد.':'خدمة الدخول لم تُفعّل بعد.');
+  if(!isReport&&!['rawafedPinRegister','rawafedPinLogin','rawafedPinPending','rawafedPinApprove','rawafedPinReject'].includes(route))return respond({},404);
   const raw=await request.text();if(raw.length>4096)throw new HttpsError('invalid-argument','طلب غير صالح.');
   const data=JSON.parse(raw).data;if(!data||typeof data!=='object'||Array.isArray(data))throw new HttpsError('invalid-argument','طلب غير صالح.');
   const isAdmin=['rawafedPinPending','rawafedPinApprove','rawafedPinReject'].includes(route);
-  const identity=isAdmin?await verifyAdminRequest(request,env):null;
-  if(isAdmin&&!identity)throw new HttpsError('permission-denied','هذه العملية للمشرفة العامة فقط.');
+  const identity=(isAdmin||route==='rawafedReports')?await verifyAdminRequest(request,env,route==='rawafedReports'):null;
+  if((isAdmin||route==='rawafedReports')&&!identity)throw new HttpsError('permission-denied','هذه العملية للمشرفة العامة فقط.');
   const services=await createServices(env);const handlers=makeHandlers(env,services);
   const result=await handlers[route]({data,auth:identity,rawRequest:{ip:request.headers.get('CF-Connecting-IP')||'unknown'}});
   return respond({data:result});
